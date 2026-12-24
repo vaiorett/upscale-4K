@@ -196,6 +196,7 @@ def parse_job(argv):
     parser.add_argument("--matrix", required=True)
     parser.add_argument("--frame", type=int, default=-1)
     parser.add_argument("--luma-only", action="store_true")
+    parser.add_argument("--prefer-six", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -226,9 +227,25 @@ def load_runtime():
 
 
 SIZES = [(1184, 1920), (1088, 1056), (704, 1024), (512, 704), (384, 512)]
+_six_failed = False  # A queued process remembers only its own allocation failure.
+
+
+def plans(args, free, gpu, failed):
+    """Preserve normal plans except for the measured 720p to UHD Fine route."""
+    first = 0 if free >= 14.75 else 1 if free >= 13.4 else 2 if free >= 12.6 else 3
+    eligible = (getattr(args, "prefer_six", False) and "RTX 3080 Laptop" in gpu and
+                tuple(args.src) == (720, 1280) and tuple(args.dest) == (2160, 3840))
+    if eligible:
+        first = max(1, first)
+    regular = [(SIZES[first], False)] + [(s, True) for s in SIZES[first:]]
+    # The probe peaked at 13.43 GiB reserved. Keep roughly 1 GiB of margin.
+    if eligible and not failed and free >= 14.4:
+        return [(SIZES[0], False)] + regular
+    return regular
 
 
 def run_job(models, device, args):
+    global _six_failed
     started = time.perf_counter()
     count, rem = divmod(args.source.stat().st_size, math.prod(args.src)*3)
     if not count or rem or args.frame >= count:
@@ -243,18 +260,20 @@ def run_job(models, device, args):
         # Include the model itself and reusable allocator blocks when comparing
         # with the original pre-load thresholds, also for a warm batch.
         free = (torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device)) / 2**30
-        first = 0 if free >= 14.75 else 1 if free >= 13.4 else 2 if free >= 12.6 else 3
-        # A large convolution at the 21-frame prefix can exhaust memory even
-        # when the actual attention fits. Retry that geometry before retiling.
-        attempts = [(SIZES[first], False)] + [(size, True) for size in SIZES[first:]]
-        for size, chunk_lq in attempts:
+        attempts = plans(args, free, torch.cuda.get_device_name(device), _six_failed)
+        for attempt, (size, chunk_lq) in enumerate(attempts):
             args.chunk_lq = chunk_lq
             try:
                 run(models, frames, output, args, size, device)
                 break
             except torch.cuda.OutOfMemoryError:
-                status(.08, "顯存不足，降低輸入投影峰值並重試…" if not chunk_lq else
-                       "顯存不足，改用更小的重疊區塊重新處理…")
+                next_plan = attempts[attempt+1] if attempt+1 < len(attempts) else None
+                if size == SIZES[0] and next_plan == (SIZES[1], False):
+                    _six_failed = True
+                    status(.08, "6 區塊顯存不足，改用 12 區塊重新處理。")
+                elif next_plan:
+                    status(.08, "顯存不足，降低輸入投影峰值並重試…" if not chunk_lq else
+                           "顯存不足，改用更小的重疊區塊重新處理…")
             gc.collect()
             torch.cuda.empty_cache()
         else:
@@ -262,7 +281,11 @@ def run_job(models, device, args):
         output.flush()
         peak = torch.cuda.max_memory_allocated(device) / 2**30
         elapsed = time.perf_counter() - started
-        status(1, f"ReCaVSR 重建 {elapsed:.1f} 秒　PyTorch 顯存峰值 {peak:.2f} GiB")
+        mh, mw = size if w >= h else size[::-1]
+        tiles = len(slices(h, mh)) * len(slices(w, mw))
+        speed = f" · {count/elapsed:.3f} fps" if args.frame < 0 and elapsed > 0 else ""
+        retry = f" · 重試 {attempt} 次" if attempt else ""
+        status(1, f"重建 {tiles} 區塊 · {elapsed:.1f} 秒{speed} · PyTorch 峰值 {peak:.2f} GiB{retry}")
 
 
 def main():

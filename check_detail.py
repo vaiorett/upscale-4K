@@ -6,7 +6,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from concurrent.futures import ThreadPoolExecutor
 import subprocess as sp
 import cv2
@@ -56,6 +56,57 @@ def tiles():
                     worker.feather(coverage[top:bottom,left:right],overlap)
             assert coverage.min()>.99 and coverage.max()<1.01
     print("PASS  Landscape, portrait and square tile coverage",flush=True)
+
+
+def tile_policy(folder):
+    """Exercise the CUDA allocation retry without a GPU or downloaded weights."""
+    import torch
+    gpu = "NVIDIA GeForce RTX 3080 Laptop GPU"
+    src, out = folder / "input.rgb", folder / "output.y"
+    args = worker.parse_job([str(src), str(out), "--src", "720", "1280",
+                             "--dest", "2160", "3840", "--matrix", "bt709",
+                             "--luma-only", "--prefer-six"])
+    six, twelve, smaller = worker.SIZES[:3]
+    for (h, w), n in [(six, 6), (twelve, 12)]:
+        assert len(worker.slices(2160, h)) * len(worker.slices(3840, w)) == n
+    assert worker.plans(args, 14.4, gpu, False)[:2] == [(six, False), (twelve, False)]
+    assert worker.plans(args, 14.39, gpu, False)[0] == (twelve, False)
+    assert worker.plans(args, 12.8, gpu, False)[0] == (smaller, False)
+    assert worker.plans(args, 14.7, "Other GPU", False)[0] == (twelve, False)
+    for override in [dict(prefer_six=False), dict(src=(1280, 720)), dict(dest=(1080, 1920))]:
+        other = SimpleNamespace(**(vars(args) | override))
+        assert worker.plans(other, 14.7, gpu, False)[0] == (twelve, False)
+        assert worker.plans(other, 14.75, gpu, False)[0] == (six, False)
+
+    src.write_bytes(bytes(720 * 1280 * 3))
+    cuda = MagicMock()
+    cuda.OutOfMemoryError = torch.cuda.OutOfMemoryError
+    cuda.get_device_name.return_value = gpu
+    cuda.mem_get_info.return_value = (5 * 2**30, 16 * 2**30)
+    cuda.memory_reserved.return_value = 10 * 2**30
+    cuda.max_memory_allocated.return_value = 13 * 2**30
+    runtime = SimpleNamespace(cuda=cuda, inference_mode=torch.inference_mode)
+    attempts = []
+
+    def predict(models, frames, output, job, size, device):
+        attempts.append((size, job.chunk_lq))
+        if size == six:
+            raise torch.cuda.OutOfMemoryError("simulated")
+        output[:] = 128
+
+    with (
+        patch.object(worker, "torch", runtime, create=True),
+        patch.object(worker, "np", np, create=True),
+        patch.object(worker, "_six_failed", False),
+        patch.object(worker, "run", predict),
+        patch.object(worker, "status") as report,
+    ):
+        worker.run_job((), None, args)
+        assert "12 區塊" in report.call_args.args[1] and "重試 1 次" in report.call_args.args[1]
+        worker.run_job((), None, args)
+        assert attempts == [(six, False), (twelve, False), (twelve, False)]
+        assert "重試" not in report.call_args.args[1]
+    print("PASS  Six-tile selection, simulated CUDA OOM and batch fallback", flush=True)
 
 
 def resize_and_projection():
@@ -216,7 +267,8 @@ def integration(folder):
             assert "--luma-only" in cmd
             h,w=map(int,cmd[cmd.index('--dest')+1:cmd.index('--dest')+3])
             observed.append((w,h))
-            count=1 if cmd[-1]!='-1' else m.frames
+            sh,sw=map(int,cmd[cmd.index('--src')+1:cmd.index('--src')+3])
+            count=1 if cmd[-1]!='-1' else Path(cmd[5]).stat().st_size//(sh*sw*3)
             with open(cmd[6],'xb') as out:
                 for i in range(count):
                     out.write(bytes([168+i])*(h*w))
@@ -234,6 +286,15 @@ def integration(folder):
             assert np.allclose(yy.mean(axis=(1,2)),168+np.arange(m.frames),atol=.5)
             assert audio(p)==same
         assert observed==[(1920,1080),(2560,1440),(1920,1080)],observed
+        p = engine.export(large, 1080, 100, engine.FINE, folder, short=True)
+        assert engine.inspect(p).frames == large.frames < 29
+        longer = folder / 'longer.mp4'
+        ff('-f','lavfi','-i','color=black:s=320x180:r=24:d=1.5','-c:v','libx264',longer)
+        p = engine.export(engine.inspect(longer), 1080, 100, engine.FINE, folder, short=True)
+        assert engine.inspect(p).frames == 29
+        y = ff('-i',p,'-vf','extractplanes=y','-frames:v','1','-f','rawvideo','-')
+        assert np.allclose(np.frombuffer(y, np.uint8).reshape(1080, 1920).mean(axis=0), 168, atol=1)
+        print("PASS  Full-picture AI sample, 29-frame cap and shorter sources", flush=True)
     print("PASS  Three model pathways with simulated inference only",flush=True)
     p=engine.export(m,0,0,engine.REFINE,folder,fps='2x',method='ffmpeg')
     assert engine.inspect(p).frames==m.frames*2 and audio(p)==same
@@ -254,5 +315,6 @@ if __name__=='__main__':
     resize_and_projection()
     tile_state()
     with tempfile.TemporaryDirectory() as tmp:
+        tile_policy(Path(tmp))
         batch_protocol(Path(tmp))
         integration(Path(tmp))

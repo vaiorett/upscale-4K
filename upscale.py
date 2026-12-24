@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """upscale graphical front end for Linux. MIT."""
+import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -74,6 +76,77 @@ def fit(obj, text):
     obj.setToolTip(text)
 
 
+class BoardMeter:
+    """Optional local sampler for the single GPU. Never interrupt an export."""
+    def __init__(self):
+        self.attempted = False
+        self.proc = None
+        self.peak = self.total_clock = self.nclock = 0
+        self.index = None
+        self.multiple = False
+
+    def begin(self):
+        if self.attempted:
+            return
+        self.attempted = True
+        cmd = ["nvidia-smi", "--query-gpu=index,memory.used,clocks.sm",
+               "--format=csv,noheader,nounits", "-lms", "200"]
+        if shutil.which("stdbuf"):
+            cmd = ["stdbuf", "-oL", *cmd]
+        if not shutil.which("nvidia-smi"):
+            return
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, text=True, errors="replace")
+        except OSError:
+            return
+        self.thread = threading.Thread(target=self.read, args=(self.proc.stdout,), daemon=True)
+        try:
+            self.thread.start()
+        except RuntimeError:
+            self.thread = None
+            self.close()
+
+    def read(self, stream):
+        for line in stream:
+            try:
+                index, memory, clock = line.strip().split(",")
+                index, memory = int(index), float(memory)
+            except ValueError:
+                continue
+            if self.index is not None and index != self.index:
+                self.multiple = True
+                continue
+            self.index = index
+            self.peak = max(self.peak, memory / 1024)
+            try:
+                self.total_clock += float(clock)
+                self.nclock += 1
+            except ValueError:
+                pass
+
+    def close(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return ""
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if self.thread:
+            self.thread.join()
+        proc.stdout.close()
+        if self.multiple or not self.peak:
+            return ""
+        text = f" · 整卡取樣峰值 {self.peak:.2f} GiB"
+        if self.nclock:
+            text += f" · 平均 SM {self.total_clock/self.nclock:.0f} MHz"
+        return text
+
+
 class Task(QThread):
     progress = Signal(int, str)
 
@@ -85,6 +158,7 @@ class Task(QThread):
         self.fps,self.method=fps,method
         self.stop = threading.Event()
         self.errors, self.results = [], []
+        self.rebuild_stats = ""
         self.images = self.media = None
 
     def run(self):
@@ -95,9 +169,16 @@ class Task(QThread):
         for idx, path in enumerate(self.files):
             if self.stop.is_set():
                 return
+            meter = BoardMeter()
             try:
                 media = self.media = engine.inspect(path)
                 def report(fraction, message):
+                    if self.kind != "frame" and message.startswith("ReCaVSR 5B 已載入"):
+                        meter.begin()
+                    if self.kind != "frame" and message.startswith("重建 ") and "PyTorch 峰值" in message:
+                        message += meter.close()
+                        self.rebuild_stats = message
+                        print(f"[{idx+1}/{len(self.files)}] {message}", flush=True)
                     self.progress.emit(round(1000 * (idx+fraction) / len(self.files)), message)
                 if self.kind == "frame":
                     w, h = media.size(self.height)
@@ -114,12 +195,14 @@ class Task(QThread):
                 update(0)
                 path_out = engine.export(media, self.height, self.mix, self.model, self.dest,
                                          self.kind == "sample", self.stop, update, report, self.fps,
-                                         self.method, batch=batch)
+                                         self.method, batch=batch, short=self.kind == "short")
                 self.results.append(path_out)
             except engine.Cancelled:
                 return
             except Exception as exc:
                 self.errors.append(f"{path.name}\n{exc}")
+            finally:
+                meter.close()
 
 
 class Window(QMainWindow):
@@ -128,7 +211,7 @@ class Window(QMainWindow):
         self.files = []
         self.dest = self.active = self.pending = self.result = self.media = None
         self.closing = False
-        self.setWindowTitle("upscale  ·  4K 細節版")
+        self.setWindowTitle("upscale  ·  4K 細節版  ·  3080 Laptop  ·  6 區塊優先")
         self.setWindowIcon(QIcon(str(ROOT / "mark.svg")))
         self.setMinimumSize(900, 680)
         self.resize(1140, 756)
@@ -228,7 +311,7 @@ class Window(QMainWindow):
         scale_controls.addLayout(row(label("細節混合比例"), None, self.amount))
         self.mix = QSlider(Qt.Orientation.Horizontal)
         self.mix.setRange(0, 100)
-        self.mix.setValue(100)
+        self.mix.setValue(85)
         self.mix.valueChanged.connect(self.change_mix)
         scale_controls.addWidget(self.mix)
         self.presets = []
@@ -273,7 +356,9 @@ class Window(QMainWindow):
         self.trial = button("匯出 3 秒分屏試片", lambda: self.request("sample"))
         self.trial.setToolTip("只處理目前選取影片的開頭。左側一般放大，右側套用目前的細節比例。")
         self.render = button("匯出全部", lambda: self.request("export"), "action")
-        controls.addWidget(self.trial)
+        self.short_trial = button("29 幀全畫面", lambda: self.request("short"))
+        self.short_trial.setToolTip("選用原幀率，匯出目前影片開頭最多 29 幀，保留整幅升頻畫面。")
+        controls.addLayout(row(self.trial, self.short_trial))
         controls.addWidget(self.render)
         self.status = flexible(label("", "info"))
         self.stop = button("取消處理", self.cancel, "tiny")
@@ -326,7 +411,9 @@ class Window(QMainWindow):
             control.setEnabled(free)
         for control in (self.mix,self.model,*(b for b,_ in self.presets)):
             control.setEnabled(free and scale)
-        self.trial.setText("匯出 3 秒動態試片" if fps else "匯出 3 秒分屏試片")
+        self.trial.setText("匯出 3 秒動態試片" if fps else "3 秒分屏")
+        self.short_trial.setVisible(scale and not fps and self.model.currentData()!=engine.REFINE)
+        self.short_trial.setEnabled(free and has and self.mix.value()>0)
         if fps:
             self.trial.setToolTip("用目前的解析度和幀率輸出前三秒，保留完整畫面。")
             text = "選「2 倍」可用 SPEED。試片可看動作。" if not speed_ok else "播放動態試片確認移動邊緣。"
@@ -458,10 +545,13 @@ class Window(QMainWindow):
     def change_method(self):
         self.base_only = True
         self.change_mix(self.mix.value())
+        self.ui_state()
         if self.mix.value():
             self.refresh()
 
     def change_mix(self, value):
+        if hasattr(self,"short_trial"):
+            self.short_trial.setEnabled(bool(value and self.files and not self.busy()))
         self.amount.setText(f"{value}%")
         for b, v in self.presets:
             b.setChecked(value == v)
@@ -606,14 +696,17 @@ class Window(QMainWindow):
                 self.result = job.results[-1]
                 self.open_result.show()
                 self.open_dir.show()
-                self.open_result.setText("播放試片" if job.kind == "sample" else "播放成品")
+                self.open_result.setText("播放試片" if job.kind in ("short","sample") else "播放成品")
                 self.open_dir.setToolTip(str(self.result.parent))
                 self.open_result.setToolTip(str(self.result))
                 self.bar.setValue(1000)
-                if job.kind == "sample":
+                if job.kind == "short":
+                    fit(self.status, "全畫面試片已儲存　" + job.rebuild_stats)
+                elif job.kind == "sample":
                     self.status.setText("補幀試片已儲存。按「播放試片」查看動作。" if job.fps else "試片已儲存。左側為一般放大，右側為細節處理結果。")
                 else:
-                    fit(self.status, f"完成 {len(job.results)} 支　·　{self.result.parent}")
+                    info = job.rebuild_stats if len(job.results)==1 and job.rebuild_stats else self.result.parent
+                    fit(self.status, f"完成 {len(job.results)} 支　·　{info}")
         if job.stop.is_set():
             if job.kind == "frame":
                 self.compare.clear()

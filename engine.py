@@ -46,6 +46,7 @@ def encoding(model, active, motion=False):
 
 RUNTIME = ROOT / "temporal"
 LIMIT = 3.0
+SHORT = 29
 
 
 class Cancelled(Exception):
@@ -189,11 +190,14 @@ def command(m, height, mix, model, mode, seek=0, detail=None):
         if not detail:
             raise ValueError("缺少細節處理結果。")
         args += luma_input(m, height, detail)
-    args += ["-filter_complex", graph(m, height, mix, model, mode), "-map", "[out]"]
+    layout = "full" if mode == "short" else mode
+    args += ["-filter_complex", graph(m, height, mix, model, layout), "-map", "[out]"]
     if mode == "pair":
         return args + ["-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
     if mode == "preview":
         args += ["-t", str(LIMIT)]
+    if mode == "short":
+        args += ["-t", str(float(min(m.frames or SHORT, SHORT) / m.rate))]
     args += ["-map", "0:a:0?", "-c:v", "libx264", *encoding(model, mix),
              "-pix_fmt", "yuv420p", "-colorspace", m.matrix, "-color_range", "tv",
              "-movflags", "+faststart"]
@@ -379,7 +383,7 @@ def check_runtime(neural=True):
 
 
 def reconstruct(m, height, scratch, cancel, notify, *, seconds=None, sample=False,
-                model=TEMPORAL, batch=None):
+                model=TEMPORAL, batch=None, short=False):
     if model == REFINE:
         return finish(m, height, scratch, cancel, notify, model, seconds, sample)
     w, h = model_size(m, height, model)
@@ -400,6 +404,8 @@ def reconstruct(m, height, scratch, cancel, notify, *, seconds=None, sample=Fals
         start = max(0, (frame - 37) // 8 * 8)
         frame -= start
         count = 21 + max(0, (frame - 20 + 7)//8) * 8
+    elif short:
+        count = SHORT
     elif sample:
         count = round(LIMIT * m.rate)
     estimated = count or m.frames or round(m.duration * m.rate)
@@ -426,9 +432,10 @@ def reconstruct(m, height, scratch, cancel, notify, *, seconds=None, sample=Fals
     if expected*w*h > shutil.disk_usage(scratch).free * .95:
         raise RuntimeError("重建暫存空間不足。")
     cmd = [str(python), "-E", "-s", "-B", str(RUNTIME/"worker.py")]
+    prefer = model == FINE and height == 2160 and (m.w, m.h) == (1280, 720)
     job = [str(source), str(detail),
            "--src", str(m.h), str(m.w), "--dest", str(h), str(w), "--matrix", m.matrix,
-           "--luma-only", "--frame", str(frame)]
+           "--luma-only", *(["--prefer-six"] if prefer else []), "--frame", str(frame)]
     if batch is None:
         invoke(cmd + job, cancel, on_model=status)
     else:
@@ -518,12 +525,16 @@ def pair(m, height, model, seconds, cancel, on_model=lambda f, msg: None):
 
 def export(m, height=1080, mix=100, model=TEMPORAL, out_dir=None, preview=False,
            cancel=None, on_progress=lambda fraction: None, on_model=None, fps=None, method="rife",
-           *, batch=None):
+           *, batch=None, short=False):
     cancel = cancel or threading.Event()
     mode = "preview" if preview else "full"
     if not 0 <= mix <= 100 or model not in MODELS:
         raise ValueError("混合比例或模型無效。")
     rate = motion.target(m,fps,method)
+    if short:
+        if rate or not mix or not height or model == REFINE:
+            raise ValueError("29 幀全畫面試片需要 AI 升頻、非零混合比例與原幀率。")
+        mode, preview = "short", True
     if not height:
         if not rate:
             raise ValueError("原尺寸模式請選擇補幀幀率。")
@@ -533,6 +544,9 @@ def export(m, height=1080, mix=100, model=TEMPORAL, out_dir=None, preview=False,
     dest.mkdir(parents=True, exist_ok=True)
     length = min(m.duration, LIMIT) if preview else m.duration
     label = ("sample-" if rate else "AB-") if preview else ""
+    if short:
+        length = min(m.duration, float(SHORT / m.rate))
+        label = "sample29-"
     name = f"{m.path.stem}.upscale-{label}" + (f"{height}p-{mix}pct" if height else "original")
     if mix:
         name += "-" + TAG[model]
@@ -551,7 +565,7 @@ def export(m, height=1080, mix=100, model=TEMPORAL, out_dir=None, preview=False,
         if enhanced:
             detail, _ = reconstruct(m, height, scratch, cancel,
                 lambda f,s:report(start*f,s), sample=preview, model=model,
-                batch=batch if rate is None else None)
+                batch=batch if rate is None else None, short=short)
         if rate:
             motion.process(sys.modules[__name__],m,height,mix,model,detail,preview,rate,method,
                            scratch,tmp,cancel,lambda f,s:report(start+(1-start)*f,s))
@@ -571,6 +585,8 @@ def export(m, height=1080, mix=100, model=TEMPORAL, out_dir=None, preview=False,
             raise RuntimeError("輸出幀率或色彩標記與來源不同，未儲存。")
         if not preview and not rate and m.frames and result.frames != m.frames:
             raise RuntimeError("輸出影格數與來源不同，未儲存。")
+        if short and m.frames and result.frames != min(m.frames, SHORT):
+            raise RuntimeError("短試片影格數不符，未儲存。")
         if cancel.is_set():
             raise Cancelled
         for num in range(1, 100000):
