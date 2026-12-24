@@ -1,0 +1,34 @@
+# Model weights (downloaded from official sources via download_models.py)
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.onnx
+*.gguf
+*.pkl
+*.partial
+*.parts/
+
+# Local Python runtime, virtual environments, and compiler caches
+temporal/.venv/
+temporal/.python/
+temporal/.runtime/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Temporary scratch files, local install stamps, and generated media
+.upscale-*
+.flowblend-*
+upscale/
+*.mp4
+*.mov
+*.mkv
+*.m4v
+*.webm
+*.yuv
+*.rgb
+.DS_Store
