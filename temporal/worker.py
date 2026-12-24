@@ -1,10 +1,12 @@
 """FlowBlend's local ReCaVSR adapter. The original runtime is in recavsr_infer/."""
 import argparse
 import gc
+import json
 import math
 import os
 from pathlib import Path
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parent
 WEIGHTS = ROOT / "checkpoints"
@@ -67,41 +69,61 @@ def match_light(pred, guide):
     return pred + cv2.resize(delta, (pred.shape[1], pred.shape[0]), interpolation=cv2.INTER_LINEAR)
 
 
-def input_block(source, bounds, shape, padded, block, device):
+def resize_tile(frame, bounds, shape, interpolation):
+    """Crop before integer enlargement, keeping the full frame's pixel grid.
+
+    Include two source pixels on each side for the cubic filter. Never stretch
+    an arbitrary crop to a tile's size: that would shift the overlapping pixels.
+    """
     top, bottom, left, right = bounds
     h, w = shape
+    sh, sw = frame.shape[:2]
+    scale = w // sw
+    if (h, w) == (sh, sw):
+        return frame[top:bottom, left:right]
+    if scale >= 2 and (sh * scale, sw * scale) == (h, w):
+        y = max(0, top // scale - 2)
+        x = max(0, left // scale - 2)
+        y2 = min(sh, (bottom + scale - 1) // scale + 2)
+        x2 = min(sw, (right + scale - 1) // scale + 2)
+        frame = frame[y:y2, x:x2]
+        h, w = (y2-y) * scale, (x2-x) * scale
+        top, bottom = top - y*scale, bottom - y*scale
+        left, right = left - x*scale, right - x*scale
+    enlarged = cv2.resize(frame, (w, h), interpolation=interpolation)
+    return enlarged[top:bottom, left:right]
+
+
+def input_block(source, bounds, shape, padded, block, device):
     ph, pw = padded
     batch = np.empty((block, ph, pw, 3), np.uint8)
     for i, frame in enumerate(source):
-        enlarged = cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
-        tile = enlarged[top:bottom, left:right]
-        batch[i] = cv2.copyMakeBorder(tile, 0, ph-tile.shape[0], 0, pw-tile.shape[1],
+        tile = resize_tile(frame, bounds, shape, cv2.INTER_LINEAR)
+        if tile.shape[:2] != (ph, pw):
+            tile = cv2.copyMakeBorder(tile, 0, ph-tile.shape[0], 0, pw-tile.shape[1],
                                       cv2.BORDER_REFLECT_101)
+        batch[i] = tile
     batch[len(source):] = batch[len(source)-1]
     return (torch.from_numpy(batch).permute(3, 0, 1, 2).unsqueeze(0)
             .to(device=device, dtype=torch.float32).div_(127.5).sub_(1))
 
 
-def tile_pass(models, frames, output, args, rect, alpha, progress, device):
+def tile_pass(transformer, vae, frames, output, args, rect, alpha, progress, device):
     from recavsr_infer.runtime.decoder import create_decoder_session
     from recavsr_infer.runtime.flashdecoder import decode_block
-    from recavsr_infer.runtime.transformer import TransformerSession
     from recavsr_infer.video import block_schedule, rgb_uint8
-    model, vae, prompt = models
     top, bottom, left, right = rect
     height, width = bottom-top, right-left
-    ph, pw = aligned(height), aligned(width)
+    ph, pw = transformer.height, transformer.width
     h, w = args.dest
     coefficients = [0.2126, 0.7152, 0.0722] if args.matrix == "bt709" else [0.299, 0.587, 0.114]
     coeff = np.array([coefficients], np.float32)
-    transformer = TransformerSession(model, prompt, ph, pw, seed=42)
     decoder = create_decoder_session(vae)
-    generator = torch.Generator(device=device).manual_seed(42)
     for start, valid, padded in block_schedule(len(frames)):
         x = input_block(frames[start:start+valid], rect, args.dest, (ph, pw), padded, device)
         # Shared noise at the same global coordinates also in overlapping areas.
-        noise = torch.randn((1, model.config.in_channels, 6 if not start else 2,
-                             aligned(h)//16, aligned(w)//16), generator=generator,
+        noise = torch.randn((1, transformer.model.config.in_channels, 6 if not start else 2,
+                             aligned(h)//16, aligned(w)//16), generator=transformer.generator,
                             dtype=torch.float32, device=device)
         noise = noise[..., top//16:top//16+ph//16, left//16:left//16+pw//16].contiguous()
         latent = transformer.step(x, noise=noise)
@@ -111,17 +133,21 @@ def tile_pass(models, frames, output, args, rect, alpha, progress, device):
             if not take:
                 break
             if args.frame < 0 or n <= args.frame < n + take:
-                rgb = rgb_uint8(decoded[:, :, :take], height, width)
-                for i, image in enumerate(rgb, n):
-                    if args.frame >= 0 and args.frame != i:
-                        continue
-                    ref = cv2.resize(frames[i], (w, h), interpolation=cv2.INTER_CUBIC)
-                    y = match_light(luma(image, coeff), luma(ref[top:bottom, left:right], coeff))
+                first = n if args.frame < 0 else args.frame
+                chunk = decoded[:, :, :take] if args.frame < 0 else decoded[:, :, first-n:first-n+1]
+                rgb = rgb_uint8(chunk, height, width)
+                del chunk
+                for i, image in enumerate(rgb, first):
+                    ref = resize_tile(frames[i], rect, args.dest, cv2.INTER_CUBIC)
+                    y = match_light(luma(image, coeff), luma(ref, coeff))
                     pixels = 16.0 + y * (219.0 / 255.0)
                     dst = output[i if args.frame < 0 else 0, top:bottom, left:right]
                     if top or left:
                         pixels = pixels * alpha + dst * (1-alpha)
                     dst[:] = np.clip(np.rint(pixels), 16, 235).astype(np.uint8)
+                if args.frame >= 0:
+                    progress(len(frames))
+                    return
             n += take
         if n != start+valid:
             raise RuntimeError("解碼器回傳的影格不足。")
@@ -130,6 +156,9 @@ def tile_pass(models, frames, output, args, rect, alpha, progress, device):
 
 
 def run(models, frames, output, args, size, device):
+    from recavsr_infer.runtime.transformer import TransformerSession
+    model, vae, prompt = models
+    transformer = None
     h, w = args.dest
     mh, mw = size if w >= h else size[::-1]
     rows, cols = slices(h, mh), slices(w, mw)
@@ -146,11 +175,19 @@ def run(models, frames, output, args, size, device):
             overlap = (dy, dx, rows[iy+1][2] if iy+1<len(rows) else 0,
                        cols[ix+1][2] if ix+1<len(cols) else 0)
             alpha = feather(coverage[top:bottom, left:right], overlap)
-            tile_pass(models, frames, output, args, (top, bottom, left, right),
+            shape = aligned(bottom-top), aligned(right-left)
+            if transformer is None or shape != (transformer.height, transformer.width):
+                # Free the old geometry before allocating a different one.
+                transformer = None
+                transformer = TransformerSession(model, prompt, *shape, seed=42,
+                                                 chunk_lq=args.chunk_lq)
+            else:
+                transformer.reset_state(seed=42)
+            tile_pass(transformer, vae, frames, output, args, (top, bottom, left, right),
                       alpha, update, device)
 
 
-def main():
+def parse_job(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
@@ -158,7 +195,11 @@ def main():
     parser.add_argument("--dest", nargs=2, type=int, required=True)
     parser.add_argument("--matrix", required=True)
     parser.add_argument("--frame", type=int, default=-1)
-    args = parser.parse_args()
+    parser.add_argument("--luma-only", action="store_true")
+    return parser.parse_args(argv)
+
+
+def load_runtime():
     status(0, "正在啟動本機 ReCaVSR 5B…")
     global cv2, np, torch
     import cv2
@@ -172,14 +213,6 @@ def main():
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("ReCaVSR 需要支援 BF16 的 NVIDIA 顯卡和相容的 CUDA 驅動。")
     device = torch.device("cuda:0")
-    count, rem = divmod(args.source.stat().st_size, math.prod(args.src)*3)
-    if not count or rem or args.frame >= count:
-        raise ValueError("這個位置沒有完整影格。請往前調整預覽時間。")
-    frames = np.memmap(args.source, dtype=np.uint8, mode="r", shape=(count, *args.src, 3))
-    h, w = args.dest
-    # Raw YUV420p. FFmpeg takes only the Y plane; the source supplies both chroma planes.
-    output = np.memmap(args.output, dtype=np.uint8, mode="w+",
-                       shape=(count if args.frame < 0 else 1, h*3//2, w))
     with torch.inference_mode(), torch.cuda.device(device):
         free = torch.cuda.mem_get_info()[0] / 2**30
         if free < 11.8:
@@ -189,21 +222,67 @@ def main():
         vae = load_decoder(WEIGHTS, device=device, decoder="flashdecoder",
                            checkpoint_path=WEIGHTS / "flashdecoder.safetensors")
         prompt = load_file(WEIGHTS / "prompt.safetensors")["positive"]
-        sizes = [(1184, 1920), (1088, 1056), (704, 1024), (512, 704), (384, 512)]
+    return (model, vae, prompt), device
+
+
+SIZES = [(1184, 1920), (1088, 1056), (704, 1024), (512, 704), (384, 512)]
+
+
+def run_job(models, device, args):
+    started = time.perf_counter()
+    count, rem = divmod(args.source.stat().st_size, math.prod(args.src)*3)
+    if not count or rem or args.frame >= count:
+        raise ValueError("這個位置沒有完整影格。請往前調整預覽時間。")
+    frames = np.memmap(args.source, dtype=np.uint8, mode="r", shape=(count, *args.src, 3))
+    h, w = args.dest
+    # The GUI needs only studio-range Y. Keep the legacy standalone I420 stride.
+    output = np.memmap(args.output, dtype=np.uint8, mode="w+",
+                       shape=(count if args.frame < 0 else 1, h if args.luma_only else h*3//2, w))
+    with torch.inference_mode(), torch.cuda.device(device):
+        torch.cuda.reset_peak_memory_stats(device)
+        # Include the model itself and reusable allocator blocks when comparing
+        # with the original pre-load thresholds, also for a warm batch.
+        free = (torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device)) / 2**30
         first = 0 if free >= 14.75 else 1 if free >= 13.4 else 2 if free >= 12.6 else 3
-        for size in sizes[first:]:
+        # A large convolution at the 21-frame prefix can exhaust memory even
+        # when the actual attention fits. Retry that geometry before retiling.
+        attempts = [(SIZES[first], False)] + [(size, True) for size in SIZES[first:]]
+        for size, chunk_lq in attempts:
+            args.chunk_lq = chunk_lq
             try:
-                run((model, vae, prompt), frames, output, args, size, device)
+                run(models, frames, output, args, size, device)
                 break
             except torch.cuda.OutOfMemoryError:
-                status(.08, "顯存不足，改用更小的重疊區塊重新處理…")
+                status(.08, "顯存不足，降低輸入投影峰值並重試…" if not chunk_lq else
+                       "顯存不足，改用更小的重疊區塊重新處理…")
             gc.collect()
             torch.cuda.empty_cache()
         else:
             raise RuntimeError("顯存不足。請釋放顯存後重新試一次。")
         output.flush()
-        peak = torch.cuda.max_memory_allocated() / 2**30
-        status(1, f"ReCaVSR 完成　顯存峰值 {peak:.2f} GiB")
+        peak = torch.cuda.max_memory_allocated(device) / 2**30
+        elapsed = time.perf_counter() - started
+        status(1, f"ReCaVSR 重建 {elapsed:.1f} 秒　PyTorch 顯存峰值 {peak:.2f} GiB")
+
+
+def main():
+    if sys.argv[1:] != ["--batch"]:
+        args = parse_job(sys.argv[1:])
+        models, device = load_runtime()
+        run_job(models, device, args)
+        return
+
+    # stdin is a private pipe from the queue. No server, no persistent cache.
+    # Keep only frozen weights. All mutable video state is built per tile.
+    models = None
+    for line in sys.stdin:
+        args = parse_job(json.loads(line))
+        if models is None:
+            models, device = load_runtime()
+        else:
+            status(.02, "沿用已載入的 ReCaVSR 5B，重新建立影格狀態…")
+        run_job(models, device, args)
+        print("job_done", flush=True)
 
 
 if __name__ == "__main__":

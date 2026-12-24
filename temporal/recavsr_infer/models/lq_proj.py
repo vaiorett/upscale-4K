@@ -1,3 +1,4 @@
+# Modified for upscale-4K: project the LQ condition in smaller causal chunks.
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -244,6 +245,25 @@ class LQ4xProj(nn.Module):
             expected_height=height // self.spatial_downsample_factor,
             expected_width=width // self.spatial_downsample_factor,
         )
+
+    def project_in_chunks(
+        self, video: torch.Tensor, state: LQ4xProjStreamingState
+    ) -> torch.Tensor:
+        """Reduce convolution peak memory without resetting temporal state.
+
+        The released model consumes a 21-frame prefix and 8-frame body blocks.
+        Keep the first frame with the first four, then advance by four. Both
+        strided convolutions retain their own history across calls. The DiT
+        still gets all tokens for the original block in one attention pass.
+        """
+        step = self.temporal_downsample_factor
+        first = step + int(state.conv1.seen_frames == 0)
+        weight = self.conv1.weight
+        pieces = [self.forward_streaming(video[:, :, :first].to(weight), state)]
+        for i in range(first, video.shape[2], step):
+            piece = video[:, :, i : i + step].to(weight)
+            pieces.append(self.forward_streaming(piece, state))
+        return torch.cat(pieces, dim=1)
 
     def _validate_video(
         self,

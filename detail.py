@@ -80,8 +80,8 @@ def refine(frame, dest, gain, pool=None):
     return out
 
 
-def render(src, dst, shape, dest, gray, gain):
-    """Read limited gray or I420 and stream a luma endpoint in I420 layout."""
+def render(src, dst, shape, dest, gray, gain, *, compact=False):
+    """Standalone conversion writes I420. The engine compacts its private Y file."""
     sh, sw = shape
     h, w = dest
     if min(sh,sw,h,w) <= 0 or any(n%2 for n in (h,w,sh,sw)):
@@ -90,9 +90,13 @@ def render(src, dst, shape, dest, gray, gain):
     count, rem = divmod(src.stat().st_size, stride)
     if rem or count < 1:
         raise ValueError('細節輸入沒有完整影格。')
-    neutral = bytes([128]) * (h*w//2)
+    if compact and (not gray or dst is not None or h > sh or w > sw or src.suffix != ".y"):
+        raise ValueError("原地精修只接受等大或縮小的暫存 .y 影格。")
+    neutral = b"" if compact else bytes([128]) * (h*w//2)
     n = min(4, os.cpu_count() or 1)
-    with src.open('rb') as inp, dst.open('xb') as out, ThreadPoolExecutor(n) as pool:
+    # Independent cursors. Each frame has been read into memory before its
+    # output is written, and a reduced frame never overlaps the next input.
+    with src.open('rb') as inp, (src.open('r+b') if compact else dst.open('xb')) as out, ThreadPoolExecutor(n) as pool:
         for i in range(count):
             buf = inp.read(stride)
             if len(buf) != stride:
@@ -102,15 +106,21 @@ def render(src, dst, shape, dest, gray, gain):
             out.write(neutral)
             if i % max(1, count//100) == 0 or i+1 == count:
                 print(f'progress={(i+1)/count:.6f} 紋理精修　{i+1}/{count}', flush=True)
+        if compact:
+            out.truncate()
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('src', type=Path)
-    p.add_argument('dst', type=Path)
+    p.add_argument('dst', type=Path, nargs='?')
     p.add_argument('--src-size', type=int, nargs=2, required=True)
     p.add_argument('--dest', type=int, nargs=2, required=True)
     p.add_argument('--gray', action='store_true')
+    p.add_argument('--compact-gray', action='store_true', help='原地精修暫存 .y 檔，請勿指定輸出檔')
     p.add_argument('--gain', type=float, default=1.)
     a = p.parse_args()
-    render(a.src, a.dst, a.src_size, a.dest, a.gray, a.gain)
+    if a.compact_gray != (a.dst is None):
+        p.error('一般模式需指定輸出檔，--compact-gray 模式只接受一個暫存檔。')
+    render(a.src, a.dst, a.src_size, a.dest, a.gray or a.compact_gray, a.gain,
+           compact=a.compact_gray)

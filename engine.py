@@ -10,6 +10,7 @@ import subprocess as sp
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -150,7 +151,10 @@ def graph(m, height, mix, model, mode):
         prefix = f"{first},{plain},settb=expr=1/({rate}),setpts=N"
         prefix += "[base];" if mode == "full" else ",split[left][base];"
         alpha = 1 if mode == "pair" else mix / 100
-        prefix += (f"[1:v]format=yuv420p10le,settb=expr=1/({rate}),setpts=N,setsar=1,"
+        # Gray input is already in limited Y code values. Preserve the 8-bit
+        # codes before widening, or swscale will compress the range twice.
+        prefix += ("[1:v]scale=in_range=pc:out_range=pc,format=yuv420p,setparams=range=limited,"
+                   f"format=yuv420p10le,settb=expr=1/({rate}),setpts=N,setsar=1,"
                    f"{color}[ai];"
                    f"[ai][base]blend=c0_opacity={alpha:.3f}:c1_opacity=0:c2_opacity=0:shortest=1")
         if mode == "full":
@@ -170,6 +174,12 @@ def graph(m, height, mix, model, mode):
             f"format=yuv420p,{color}[out]")
 
 
+def luma_input(m, height, detail):
+    w, h = m.size(height)
+    return ["-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}",
+            "-framerate", str(m.rate), "-i", str(detail)]
+
+
 def command(m, height, mix, model, mode, seek=0, detail=None):
     args = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-xerror"]
     if mode == "pair" and seek > 0:
@@ -178,9 +188,7 @@ def command(m, height, mix, model, mode, seek=0, detail=None):
     if mix:
         if not detail:
             raise ValueError("缺少細節處理結果。")
-        w, h = m.size(height)
-        args += ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}",
-                 "-framerate", str(m.rate), "-i", str(detail)]
+        args += luma_input(m, height, detail)
     args += ["-filter_complex", graph(m, height, mix, model, mode), "-map", "[out]"]
     if mode == "pair":
         return args + ["-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
@@ -188,7 +196,10 @@ def command(m, height, mix, model, mode, seek=0, detail=None):
         args += ["-t", str(LIMIT)]
     args += ["-map", "0:a:0?", "-c:v", "libx264", *encoding(model, mix),
              "-pix_fmt", "yuv420p", "-colorspace", m.matrix, "-color_range", "tv",
-             "-fps_mode", "passthrough", "-movflags", "+faststart"]
+             "-movflags", "+faststart"]
+    # On FFmpeg 7 blend can lose the last frame duration in passthrough
+    # mode. Both branches already have consecutive PTS at the source rate.
+    args += ["-r:v", str(m.rate), "-fps_mode", "cfr"] if mix else ["-fps_mode", "passthrough"]
     if m.transfer and m.transfer != "unknown":
         args += ["-color_trc", m.transfer]
     if m.primaries and m.primaries != "unknown":
@@ -270,6 +281,89 @@ def invoke(args, cancel, on_time=None, on_model=None, progress_rate=None):
         return payload
 
 
+class ModelBatch:
+    """One serial ReCaVSR process per queue. Never keep it between exports."""
+    def __init__(self):
+        self.child = None
+
+    def start(self, command):
+        events = self.events = queue.Queue()
+        self.log = tempfile.TemporaryFile()
+        try:
+            child = self.child = sp.Popen([*command, "--batch"], cwd=ROOT,
+                stdin=sp.PIPE, stdout=sp.PIPE, stderr=self.log)
+        except BaseException:
+            self.log.close()
+            raise
+
+        def read():
+            try:
+                for line in child.stdout:
+                    if line.startswith(b"progress=") or line.strip() == b"job_done":
+                        events.put(line.strip())
+            finally:
+                events.put(None)
+        self.reader = threading.Thread(target=read, daemon=True)
+        self.reader.start()
+
+    def close(self, abort=False):
+        child, self.child = self.child, None
+        if child is None:
+            return
+        if abort and child.poll() is None:
+            child.terminate()
+        try:
+            child.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            child.wait(timeout=3)
+        except sp.TimeoutExpired:
+            child.kill()
+            child.wait()
+        self.reader.join()
+        child.stdout.close()
+        self.log.close()
+
+    def infer(self, command, job, cancel, notify):
+        if cancel.is_set():
+            raise Cancelled
+        if self.child is None:
+            self.start(command)
+        try:
+            self.child.stdin.write((json.dumps(job) + "\n").encode("ascii"))
+            self.child.stdin.flush()
+            while not cancel.is_set():
+                try:
+                    event = self.events.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                if event == b"job_done":
+                    return
+                if event is None:
+                    self.log.seek(0)
+                    detail = self.log.read().decode(errors="replace").strip()
+                    raise RuntimeError("ReCaVSR 處理程序意外結束。\n" + detail[-1200:])
+                fraction, message = event[9:].decode(errors="replace").split(" ", 1)
+                notify(float(fraction), message)
+            raise Cancelled
+        except BaseException:
+            # No partial job or unconsumed message can leak into the next clip.
+            self.close(abort=True)
+            raise
+
+
+@contextmanager
+def model_batch(paths, fps):
+    # Release GPU memory before running a separate interpolation model.
+    batch = ModelBatch() if len(paths) > 1 and not fps else None
+    try:
+        yield batch
+    finally:
+        if batch is not None:
+            batch.close()
+
+
 def check_runtime(neural=True):
     python = RUNTIME / ".venv/bin/python"
     if not python.is_file():
@@ -284,7 +378,8 @@ def check_runtime(neural=True):
     return python
 
 
-def reconstruct(m, height, scratch, cancel, notify, *, seconds=None, sample=False, model=TEMPORAL):
+def reconstruct(m, height, scratch, cancel, notify, *, seconds=None, sample=False,
+                model=TEMPORAL, batch=None):
     if model == REFINE:
         return finish(m, height, scratch, cancel, notify, model, seconds, sample)
     w, h = model_size(m, height, model)
@@ -294,7 +389,7 @@ def reconstruct(m, height, scratch, cancel, notify, *, seconds=None, sample=Fals
             notify(.78 * f, text)
     else:
         status = notify
-    source, detail = Path(scratch)/"input.rgb", Path(scratch)/"output.yuv"
+    source, detail = Path(scratch)/"input.rgb", Path(scratch)/"output.y"
     # Preview uses the same causal prefix and padded blocks as export. Bound
     # the history for seeks in long clips to keep previews interactive.
     frame, start, count = -1, 0, 0
@@ -308,11 +403,9 @@ def reconstruct(m, height, scratch, cancel, notify, *, seconds=None, sample=Fals
     elif sample:
         count = round(LIMIT * m.rate)
     estimated = count or m.frames or round(m.duration * m.rate)
-    needed = estimated * m.w*m.h*3 + (1 if seconds is not None else estimated)*w*h*3//2
-    if model != TEMPORAL:
-        dw, dh = m.size(height)
-        needed = max(needed, (1 if seconds is not None else estimated) *
-                     (w*h + dw*dh)*3//2)
+    if m.frames:
+        estimated = min(estimated, m.frames - start)
+    needed = estimated * m.w*m.h*3 + (1 if seconds is not None else estimated)*w*h
     if needed > shutil.disk_usage(scratch).free * .95:
         raise RuntimeError(f"暫存空間不足。這次推理約需 {needed/2**30:.1f} GiB。")
     status(0, f"準備 ReCaVSR 連續影格　{w} × {h}…")
@@ -325,12 +418,22 @@ def reconstruct(m, height, scratch, cancel, notify, *, seconds=None, sample=Fals
     args += ["-vf", trim+scale, "-fps_mode", "passthrough", "-pix_fmt", "rgb24",
              "-f", "rawvideo", str(source)]
     invoke(args, cancel)
-    cmd = [str(python), "-E", "-s", "-B", str(RUNTIME/"worker.py"), str(source), str(detail),
+    n, rem = divmod(source.stat().st_size, m.w*m.h*3)
+    if not n or rem or frame >= n:
+        raise RuntimeError("無法取得完整來源影格。")
+    expected = 1 if frame >= 0 else n
+    # Check the actual decoded count too, even when container duration was missing.
+    if expected*w*h > shutil.disk_usage(scratch).free * .95:
+        raise RuntimeError("重建暫存空間不足。")
+    cmd = [str(python), "-E", "-s", "-B", str(RUNTIME/"worker.py")]
+    job = [str(source), str(detail),
            "--src", str(m.h), str(m.w), "--dest", str(h), str(w), "--matrix", m.matrix,
-           "--frame", str(frame)]
-    invoke(cmd, cancel, on_model=status)
-    expected = 1 if frame >= 0 else source.stat().st_size // (m.w*m.h*3)
-    if not detail.exists() or detail.stat().st_size != expected*w*h*3//2:
+           "--luma-only", "--frame", str(frame)]
+    if batch is None:
+        invoke(cmd + job, cancel, on_model=status)
+    else:
+        batch.infer(cmd, job, cancel, status)
+    if not detail.exists() or detail.stat().st_size != expected*w*h:
         raise RuntimeError("ReCaVSR 回傳影格不足。")
     source.unlink()
     number = (start + frame) if frame >= 0 else None
@@ -346,7 +449,6 @@ def finish(m, height, scratch, cancel, notify, model, seconds, sample, raw=None,
     python = check_runtime(neural=False)
     dw, dh = m.size(height)
     sw, sh = model_size(m, height, model)
-    dst = Path(scratch)/"texture.yuv"
     gray = raw is None
     if gray:
         # Keep the Y plane at video range. Don't round-trip through RGB.
@@ -357,7 +459,7 @@ def finish(m, height, scratch, cancel, notify, model, seconds, sample, raw=None,
                 number = min(m.frames-1, number)
         count = 1 if number is not None else (round(LIMIT*m.rate) if sample else 0)
         estimated = count or m.frames or round(m.duration * m.rate)
-        needed = estimated * dw * dh * 5//2
+        needed = estimated * dw * dh
         if needed > shutil.disk_usage(scratch).free*.95:
             raise RuntimeError(f"暫存空間不足，精修約需 {needed/2**30:.1f} GiB。")
         notify(0., "正在讀取原片亮度…")
@@ -371,22 +473,19 @@ def finish(m, height, scratch, cancel, notify, model, seconds, sample, raw=None,
                    f"in_range={'pc' if m.full else 'tv'}:out_range=tv,")
         vf += "format=yuv420p,extractplanes=y"
         invoke(args + ["-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", str(raw)], cancel)
-    count, rem = divmod(raw.stat().st_size, sw*sh if gray else sw*sh*3//2)
+    count, rem = divmod(raw.stat().st_size, sw*sh)
     if rem or not count:
         raise RuntimeError("無法取得完整亮度影格。")
-    if count*dw*dh*3//2 > shutil.disk_usage(scratch).free*.95:
-        raise RuntimeError("精修暫存空間不足。")
+    if raw.parent != Path(scratch) or raw == m.path:
+        raise ValueError("只能在本次暫存目錄內精修。")
     # Already encoded material tends to be softer than a fresh AI prediction.
-    cmd = [str(python), "-E", "-s", "-B", str(ROOT/"detail.py"), str(raw), str(dst),
+    cmd = [str(python), "-E", "-s", "-B", str(ROOT/"detail.py"), str(raw), "--compact-gray",
            "--src-size", str(sh), str(sw), "--dest", str(dh), str(dw),
            "--gain", "1.42" if gray else "0.94"]
-    if gray:
-        cmd.append("--gray")
     invoke(cmd, cancel, on_model=notify)
-    if dst.stat().st_size != count*dw*dh*3//2:
+    if raw.stat().st_size != count*dw*dh:
         raise RuntimeError("精修影格數或尺寸不符。")
-    raw.unlink()
-    return dst, number
+    return raw, number
 
 
 def pair(m, height, model, seconds, cancel, on_model=lambda f, msg: None):
@@ -418,7 +517,8 @@ def pair(m, height, model, seconds, cancel, on_model=lambda f, msg: None):
 
 
 def export(m, height=1080, mix=100, model=TEMPORAL, out_dir=None, preview=False,
-           cancel=None, on_progress=lambda fraction: None, on_model=None, fps=None, method="rife"):
+           cancel=None, on_progress=lambda fraction: None, on_model=None, fps=None, method="rife",
+           *, batch=None):
     cancel = cancel or threading.Event()
     mode = "preview" if preview else "full"
     if not 0 <= mix <= 100 or model not in MODELS:
@@ -450,7 +550,8 @@ def export(m, height=1080, mix=100, model=TEMPORAL, out_dir=None, preview=False,
                 on_progress(f)
         if enhanced:
             detail, _ = reconstruct(m, height, scratch, cancel,
-                lambda f,s:report(start*f,s), sample=preview, model=model)
+                lambda f,s:report(start*f,s), sample=preview, model=model,
+                batch=batch if rate is None else None)
         if rate:
             motion.process(sys.modules[__name__],m,height,mix,model,detail,preview,rate,method,
                            scratch,tmp,cancel,lambda f,s:report(start+(1-start)*f,s))
@@ -505,13 +606,15 @@ def main():
     if not paths:
         p.error("請指定存在的本機影片或資料夾。")
     failed = 0
-    for path in paths:
-        try:
-            print(export(inspect(path), a.height, a.mix, a.model, a.out_dir, a.preview,
-                         on_model=lambda f, msg: print(msg, flush=True),fps=a.fps,method=a.method), flush=True)
-        except Exception as exc:
-            failed += 1
-            print(f"{path.name} — {exc}", file=sys.stderr)
+    with model_batch(paths, a.fps) as batch:
+        for path in paths:
+            try:
+                print(export(inspect(path), a.height, a.mix, a.model, a.out_dir, a.preview,
+                             on_model=lambda f, msg: print(msg, flush=True),
+                             fps=a.fps, method=a.method, batch=batch), flush=True)
+            except Exception as exc:
+                failed += 1
+                print(f"{path.name} — {exc}", file=sys.stderr)
     return int(bool(failed))
 
 

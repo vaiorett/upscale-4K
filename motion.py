@@ -36,7 +36,7 @@ def process(engine, m, height, mix, model, detail, preview, rate, method, work, 
     report(0, f"準備 {name} 補幀　{float(m.rate):g} → {float(rate):g} fps")
     args = ["ffmpeg","-nostdin","-v","error","-xerror","-protocol_whitelist","file","-i",str(m.path)]
     if detail:
-        args += ["-f","rawvideo","-pix_fmt","yuv420p","-s",f"{w}x{h}","-framerate",str(m.rate),"-i",str(detail)]
+        args += engine.luma_input(m, height, detail)
     if height:
         graph = engine.graph(m,height,mix,model,"full").removesuffix("[out]")
     else:
@@ -58,11 +58,14 @@ def process(engine, m, height, mix, model, detail, preview, rate, method, work, 
                       ["-fps_mode","passthrough","-pix_fmt","yuv420p","-f","rawvideo",str(raw)],stop)
         if raw.stat().st_size!=src_count*w*h*3//2:
             raise ValueError("影格數和片長不一致，請先轉成固定幀率。")
+        if detail:
+            detail.unlink()
         cmd = [str(python),"-E","-s","-B",str(engine.ROOT/"interpolate.py"),method,
                str(raw),str(result),str(w),str(h),str(m.rate),str(rate),str(count),m.matrix]
         engine.invoke(cmd,stop,on_model=lambda f,s:report(.05+.86*f,s))
         if result.stat().st_size!=count*w*h*3//2:
             raise RuntimeError("AI 補幀結果長度錯誤。")
+        raw.unlink()
         args = args[:args.index("-i")+2]
         args += ["-f","rawvideo","-pix_fmt","yuv420p","-s",f"{w}x{h}","-framerate",str(rate),"-i",str(result),"-map","1:v"]
         tags=f"setparams=range=limited:colorspace={m.matrix}"

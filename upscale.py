@@ -88,6 +88,10 @@ class Task(QThread):
         self.images = self.media = None
 
     def run(self):
+        with engine.model_batch(self.files, self.fps) as batch:
+            self.run_queue(batch)
+
+    def run_queue(self, batch):
         for idx, path in enumerate(self.files):
             if self.stop.is_set():
                 return
@@ -109,7 +113,8 @@ class Task(QThread):
                                        f"{idx+1} / {n}　{f:.0%}　{path.name}")
                 update(0)
                 path_out = engine.export(media, self.height, self.mix, self.model, self.dest,
-                                         self.kind == "sample", self.stop, update, report, self.fps,self.method)
+                                         self.kind == "sample", self.stop, update, report, self.fps,
+                                         self.method, batch=batch)
                 self.results.append(path_out)
             except engine.Cancelled:
                 return

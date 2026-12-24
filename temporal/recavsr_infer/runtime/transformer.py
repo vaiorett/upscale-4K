@@ -1,4 +1,5 @@
 """Pure-tensor transformer blocks with per-video rolling state outside compile."""
+# Modified for upscale-4K: reset tile state and support low-memory LQ projection.
 
 from __future__ import annotations
 
@@ -134,8 +135,9 @@ class PreparedBlock(nn.Module):
 class TransformerSession:
     """State for one video: LQ convolution history, routed KV, and recycled latents.
 
-    Call step consecutively on the prefix and body chunks. Construct a new session
-    for a new video or geometry; attention chunks are never independent clips.
+    Call step consecutively on the prefix and body chunks. Use reset_state for
+    independent tiles with the same geometry, model and prompt. Construct a new
+    session for a different video or geometry.
     """
 
     @torch.inference_mode()
@@ -151,6 +153,7 @@ class TransformerSession:
         compile_blocks=False,
         compile_mode="default",
         native_norms=False,
+        chunk_lq=False,
     ):
         if (
             height % SPATIAL_TOKEN_STRIDE
@@ -166,6 +169,7 @@ class TransformerSession:
                 "A static KV router action is required for every DiT block."
             )
         self.model, self.height, self.width = model, height, width
+        self.chunk_lq = chunk_lq
         self.use_cudagraphs = compile_blocks and compile_mode in (
             "reduce-overhead",
             "max-autotune",
@@ -208,6 +212,12 @@ class TransformerSession:
                 )
                 for b in self.cores
             ]
+        self.reset_state(seed)
+
+    @torch.inference_mode()
+    def reset_state(self, seed=42):
+        """Keep fixed text projections and RoPE tables, drop temporal history."""
+        router = self.model._static_kv_router
         self.caches = [
             FixedKVCache(
                 a,
@@ -217,7 +227,7 @@ class TransformerSession:
             )
             for a in router.layer_actions
         ]
-        self.lq_state = model.lq_proj.create_streaming_state()
+        self.lq_state = self.model.lq_proj.create_streaming_state()
         self.generator = torch.Generator(device=self.device).manual_seed(seed)
         self.latent_offset, self.previous_latents = 0, None
 
@@ -260,9 +270,12 @@ class TransformerSession:
             else self.previous_latents
         )
         hidden = m.patch_embedding(noise.to(self.dtype)).flatten(2).transpose(1, 2)
-        hidden = hidden + m.lq_proj.forward_streaming(
-            lq.to(self.device, self.dtype), self.lq_state
-        )
+        if self.chunk_lq:
+            hidden = hidden + m.lq_proj.project_in_chunks(lq, self.lq_state)
+        else:
+            hidden = hidden + m.lq_proj.forward_streaming(
+                lq.to(self.device, self.dtype), self.lq_state
+            )
         hidden = hidden + m.sr_proj(
             m.patch_embedding(recycle).flatten(2).transpose(1, 2)
         )

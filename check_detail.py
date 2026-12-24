@@ -1,16 +1,22 @@
 """Offline diagnostic suite. Run with temporal/.venv/bin/python -B check_detail.py."""
 from pathlib import Path
+import json
+import sys
 import tempfile
 import threading
-from fractions import Fraction
+from types import SimpleNamespace
 from dataclasses import replace
 from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 import subprocess as sp
+import cv2
 import numpy as np
 import engine
 from detail import refine
 from temporal import worker
+
+# Match the worker's import path when it is launched as a script.
+sys.path.insert(0, str(engine.RUNTIME))
 
 
 def ff(*args):
@@ -52,10 +58,132 @@ def tiles():
     print("PASS  Landscape, portrait and square tile coverage",flush=True)
 
 
+def resize_and_projection():
+    import torch
+    from recavsr_infer.models.lq_proj import LQ4xProj
+    worker.cv2 = cv2
+    cv2.setNumThreads(4)
+    source = np.random.default_rng(6222).integers(0, 256, (720, 1280, 3), dtype=np.uint8)
+    for height, width in [(2160, 3840), (2880, 5120), (1440, 2560), (1080, 1920)]:
+        for interp in (cv2.INTER_LINEAR, cv2.INTER_CUBIC):
+            full = cv2.resize(source, (width, height), interpolation=interp)
+            for top, bottom, _ in worker.slices(height, 1184):
+                for left, right, _ in worker.slices(width, 1920):
+                    tile = worker.resize_tile(source, (top, bottom, left, right),
+                                              (height, width), interp)
+                    assert np.array_equal(tile, full[top:bottom, left:right])
+    print("PASS  720p input and guide tiles match full-frame resize", flush=True)
+    torch.manual_seed(22)
+    torch.set_num_threads(1)
+    with torch.inference_mode():
+        layer = LQ4xProj(in_dim=1, out_dim=8, hidden_dim1=6, hidden_dim2=7)
+        layer.out_proj.weight.normal_()
+        a, b = layer.create_streaming_state(), layer.create_streaming_state()
+        for length in (21, 8, 8, 8):
+            x = torch.randn(1, 1, length, 32, 64)
+            full = layer.forward_streaming(x, a)
+            split = layer.project_in_chunks(x, b)
+            torch.testing.assert_close(full, split, atol=1e-5, rtol=1e-5)
+    print("PASS  Streaming projection across prefix and three body blocks on CPU", flush=True)
+
+
+def tile_state():
+    """Exercise real streaming code with small random weights and two tiles."""
+    import torch
+    from recavsr_infer.weights import make_model
+    from recavsr_infer.models.flashdecoder.flashdecoder_wan22 import FlashDecoder
+    worker.torch, worker.np, worker.cv2 = torch, np, cv2
+    torch.manual_seed(552)
+    config = json.loads((worker.WEIGHTS / "model_config.json").read_text())
+    config.update(num_attention_heads=2, attention_head_dim=32, text_dim=32,
+                  freq_dim=16, ffn_dim=96, num_layers=2,
+                  lq_proj_hidden_dim1=16, lq_proj_hidden_dim2=24)
+    config["static_kv_router"]["layer_actions"] = ["recent_2", "recent_4_anchor"]
+    with torch.inference_mode(), patch.object(worker, "status"):
+        model = make_model(config).eval()
+        model.sr_proj.weight.normal_(std=.05)
+        model.lq_proj.out_proj.weight.normal_(std=.05)
+        vae = FlashDecoder(dim=64, depth=1, num_heads=1,
+                           num_kv_groups=1, refinement_depth=1).eval()
+        vae.decoder_type = "flashdecoder"
+        vae.vae_config = json.loads((worker.WEIGHTS / "vae_config.json").read_text())
+        models = model, vae, torch.randn((1, 8, 32))
+        frames = np.random.default_rng(326).integers(0, 256, (26, 22, 76, 3), dtype=np.uint8)
+        def run(src, n=-1):
+            args = SimpleNamespace(frame=n, dest=(66, 228), matrix="bt709", chunk_lq=False)
+            out = np.zeros((len(src) if n < 0 else 1, *args.dest), dtype=np.uint8)
+            worker.run(models, src, out, args, (192, 192), torch.device("cpu"))
+            return out
+        full = run(frames)
+        assert not np.array_equal(full[0], run(frames[::-1], 0)[0])
+        for index in (0, 7, 20, 21, 25):
+            assert np.array_equal(full[index], run(frames, index)[0])
+    print("PASS  Independent clip state and frame previews across a block boundary", flush=True)
+
+
+def batch_protocol(folder):
+    # Exercise the real parent and worker protocol without loading CUDA weights.
+    script = folder / "standin.py"
+    script.write_text("""
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd()))
+from temporal import worker
+def load():
+    with Path(__file__).with_suffix('.log').open('a') as log:
+        print(os.getpid(), file=log)
+    return (), None
+def run(models, device, args):
+    if args.src[0] == 1:
+        raise ValueError("fixture_error")
+    if args.src[0] == 2:
+        worker.status(.2, "waiting")
+        time.sleep(10)
+    args.output.write_text(str(args.source))
+    worker.status(1, "ok")
+worker.load_runtime, worker.run_job = load, run
+worker.main()
+""", encoding="utf-8")
+    command = [sys.executable, "-E", "-s", "-B", str(script)]
+    stop = threading.Event()
+    outputs = [folder/"測試 1.y", folder/"test2.y"]
+    def job(out, h=10):
+        return [out.stem, str(out), "--src", str(h), "10", "--dest", "20", "20",
+                "--matrix", "bt709", "--luma-only"]
+    def status(f, msg):
+        if msg == "waiting":
+            stop.set()
+    with engine.model_batch(outputs, None) as batch:
+        for out in outputs:
+            batch.infer(command, job(out), stop, status)
+            assert out.read_text() == out.stem
+        assert len(script.with_suffix(".log").read_text().splitlines()) == 1
+        try:
+            batch.infer(command, job(out, 1), stop, status)
+        except RuntimeError as error:
+            assert "fixture_error" in str(error) and batch.child is None
+        else:
+            raise AssertionError("worker error was lost")
+        try:
+            batch.infer(command, job(out, 2), stop, status)
+        except engine.Cancelled:
+            assert batch.child is None
+        else:
+            raise AssertionError("worker was not cancelled")
+        stop.clear()
+        batch.infer(command, job(out), stop, status)
+        child = batch.child
+    assert child.returncode == 0
+    for files, fps in [(outputs, "2x"), (outputs[:1], None)]:
+        with engine.model_batch(files, fps) as batch:
+            assert batch is None
+    print("PASS  Batch reuse, worker error, cancel, restart and exit", flush=True)
+
+
 def integration(folder):
     src=folder/'check.mp4'
     ff('-f','lavfi','-i','testsrc2=s=320x180:r=24000/1001:d=0.20',
-       '-f','lavfi','-i','sine=frequency=440:duration=0.20','-c:v','libx264',
+       '-f','lavfi','-i','anullsrc=r=44100:cl=stereo:d=0.20','-c:v','libx264',
        '-vf','setparams=range=limited:colorspace=smpte170m:color_primaries=bt709:color_trc=iec61966-2-1',
        '-colorspace','smpte170m','-color_trc','iec61966-2-1','-color_primaries','bt709','-c:a','aac',src)
     m=engine.inspect(src)
@@ -85,16 +213,16 @@ def integration(folder):
     observed=[]
     def fixture(cmd, *args, **kw):
         if len(cmd)>4 and str(cmd[4]).endswith("worker.py"):
+            assert "--luma-only" in cmd
             h,w=map(int,cmd[cmd.index('--dest')+1:cmd.index('--dest')+3])
             observed.append((w,h))
             count=1 if cmd[-1]!='-1' else m.frames
             with open(cmd[6],'xb') as out:
                 for i in range(count):
                     out.write(bytes([168+i])*(h*w))
-                    out.write(bytes([128])*(h*w//2))
             return b""
         return orig(cmd,*args,**kw)
-    with patch.object(engine,'invoke',fixture):
+    with patch.object(engine,'invoke',fixture), patch.object(engine, 'check_runtime', return_value=Path(sys.executable)):
         # Use a native 720p input so Plus can oversample both axes.
         full=folder/'720.mp4'
         ff('-i',src,'-vf','scale=1280:720','-c:v','libx264','-c:a','copy',full)
@@ -123,5 +251,8 @@ def integration(folder):
 if __name__=='__main__':
     filters()
     tiles()
+    resize_and_projection()
+    tile_state()
     with tempfile.TemporaryDirectory() as tmp:
+        batch_protocol(Path(tmp))
         integration(Path(tmp))
