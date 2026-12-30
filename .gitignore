@@ -20,7 +20,9 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Temporary scratch files, local install stamps, and generated media
+# Temporary scratch files, build outputs, private drafts, and generated media
+dist/
+docs/agensi-listing.md
 .upscale-*
 .flowblend-*
 upscale/

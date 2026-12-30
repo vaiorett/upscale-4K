@@ -102,3 +102,19 @@ python3 -B engine.py "/path/to/folder" --model fine-plus --height 2160 --mix 90 
 - 執行 `temporal/.venv/bin/python -B check_detail.py` 可檢查濾波、區塊對齊、分段投影、批次復原、預覽、輸出、音訊、取消及補幀。測試使用小型 CPU 模型與已知亮度的測試資料，無需下載權重。
 - 要驗證顯卡運算，請選「AI 精細重建」或「AI 超採樣」，加入一支短片並匯出試片。
 - 原版說明和舊測試紀錄請見 [Original.md](Original.md)。模型和程式的授權見各目錄的 [LICENSE](LICENSE)、[NOTICE.md](NOTICE.md)、[temporal/LICENSE](temporal/LICENSE) 與 [speed_vfi/LICENSE](speed_vfi/LICENSE)。
+
+---
+
+## 作為 Agent Skill 使用（Claude Code / Cursor / Codex / Agensi）
+
+本專案內建符合開放 `SKILL.md` 標準的 Agent Skill（位於 `skills/upscale-4k/`），提供三層自動路由（本機 NVIDIA GPU 離線重建 / 跨平台本機 CPU 精修與補幀 / 可選雲端英雄幀增強）及 1:1 畫質裁切驗收腳本：
+
+```sh
+# 1. 執行環境與素材預檢（唯讀，純標準庫）
+python3 -B skills/upscale-4k/scripts/preflight.py "/path/to/input.mp4" --height 2160
+
+# 2. 打包並安全自檢可上傳至 Agensi.io 等市集的 Skill 壓縮檔（不含模型權重）
+python3 -B scripts/package_skill.py
+```
+
+打包後的檔案輸出至 `dist/upscale-4k-skill.zip`，可直接用於支援開放 `SKILL.md` 標準的 Agent 平台或市集。
